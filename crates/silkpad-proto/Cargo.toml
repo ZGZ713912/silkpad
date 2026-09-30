@@ -1,0 +1,14 @@
+[package]
+name = "silkpad-proto"
+description = "Wire protocol types shared by silkpadd and its clients"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+silkpad-core.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

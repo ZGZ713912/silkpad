@@ -1,0 +1,15 @@
+[package]
+name = "silkpad-input"
+description = "evdev multitouch reader and device profiles for silkpad"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+silkpad-core.workspace = true
+evdev.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

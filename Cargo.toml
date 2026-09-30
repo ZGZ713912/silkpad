@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/silkpad-core",
+    "crates/silkpad-input",
+    "crates/silkpad-proto",
+    "crates/silkpad-rules",
+    "crates/silkpadd",
+    "crates/silkpadctl",
+]
+# The Tauri studio has its own toolchain/deps and is built separately.
+exclude = ["studio"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ZGZ713912/silkpad"
+authors = ["silkpad contributors"]
+
+[workspace.dependencies]
+silkpad-core = { path = "crates/silkpad-core" }
+silkpad-input = { path = "crates/silkpad-input" }
+silkpad-proto = { path = "crates/silkpad-proto" }
+silkpad-rules = { path = "crates/silkpad-rules" }
+
+anyhow = "=1.0.104"
+thiserror = "=2.0.21"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+clap = { version = "=4.6.7", features = ["derive"] }
+evdev = "=0.13.2"
+libc = "=0.2.189"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

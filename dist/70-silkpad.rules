@@ -1,0 +1,20 @@
+# silkpad: give the logged-in user access to Apple Magic Trackpads without
+# joining the `input` group (which would expose every keyboard on the system).
+#
+# Install: sudo install -m644 dist/70-silkpad.rules /etc/udev/rules.d/
+#          sudo udevadm control --reload && sudo udevadm trigger
+#
+# Not required during development if you are already in the `input` group.
+
+# Magic Trackpad 1 (bluetooth)
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="05ac", ATTRS{id/product}=="030e", TAG+="uaccess"
+# Magic Trackpad 2
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="05ac", ATTRS{id/product}=="0265", TAG+="uaccess"
+# Magic Trackpad (USB-C)
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="05ac", ATTRS{id/product}=="0324", TAG+="uaccess"
+
+# uinput, for the fallback output path (P1).
+# Security note: uinput can synthesise any input, including keystrokes, so
+# this lets any program running in the active session inject input. Only
+# enable it if you use the uinput fallback instead of a compositor plugin.
+#KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

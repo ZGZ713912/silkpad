@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+
+# studio
+studio/node_modules
+studio/dist
+studio/.svelte-kit
+studio/src-tauri/target
+studio/src-tauri/gen
+
+# local recordings are opt-in; commit curated ones explicitly with `git add -f`
+recordings/*.jsonl
+!recordings/fixtures/*.jsonl
+
+.idea
+.vscode
+*.swp

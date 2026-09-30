@@ -1,0 +1,18 @@
+[package]
+name = "silkpadctl"
+description = "Command-line tool for silkpad: list devices, record, replay and inspect touch data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+silkpad-core.workspace = true
+silkpad-input.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
