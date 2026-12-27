@@ -258,6 +258,9 @@ pub enum GestureTrigger {
     Tap {
         fingers: u8,
     },
+    Click {
+        fingers: u8,
+    },
     DoubleTap {
         fingers: u8,
     },
@@ -544,6 +547,82 @@ pub fn default_rules() -> Vec<GestureRule> {
                 function: "toggle".into(),
                 args: vec![],
             },
+        },
+        GestureRule {
+            id: "5f_swipe_up".into(),
+            enabled: false,
+            name: "Five-Finger Swipe Up".into(),
+            gesture: GestureTrigger::Swipe {
+                fingers: 5,
+                direction: SwipeDirection::Up,
+            },
+            app: None,
+            action: Action::Disabled,
+        },
+        GestureRule {
+            id: "5f_swipe_down".into(),
+            enabled: false,
+            name: "Five-Finger Swipe Down".into(),
+            gesture: GestureTrigger::Swipe {
+                fingers: 5,
+                direction: SwipeDirection::Down,
+            },
+            app: None,
+            action: Action::Disabled,
+        },
+        GestureRule {
+            id: "5f_swipe_left".into(),
+            enabled: false,
+            name: "Five-Finger Swipe Left".into(),
+            gesture: GestureTrigger::Swipe {
+                fingers: 5,
+                direction: SwipeDirection::Left,
+            },
+            app: None,
+            action: Action::Disabled,
+        },
+        GestureRule {
+            id: "5f_swipe_right".into(),
+            enabled: false,
+            name: "Five-Finger Swipe Right".into(),
+            gesture: GestureTrigger::Swipe {
+                fingers: 5,
+                direction: SwipeDirection::Right,
+            },
+            app: None,
+            action: Action::Disabled,
+        },
+        GestureRule {
+            id: "4f_tap".into(),
+            enabled: false,
+            name: "Four-Finger Tap".into(),
+            gesture: GestureTrigger::Tap { fingers: 4 },
+            app: None,
+            action: Action::Disabled,
+        },
+        GestureRule {
+            id: "4f_click".into(),
+            enabled: false,
+            name: "Four-Finger Physical Click".into(),
+            gesture: GestureTrigger::Click { fingers: 4 },
+            app: None,
+            action: Action::Disabled,
+        },
+        GestureRule {
+            id: "5f_tap".into(),
+            enabled: false,
+            name: "Five-Finger Tap".into(),
+            gesture: GestureTrigger::Tap { fingers: 5 },
+            app: None,
+            action: Action::Disabled,
+        },
+        GestureRule {
+            id: "5f_click".into(),
+            enabled: false,
+            name: "Five-Finger Physical Click".into(),
+            gesture: GestureTrigger::Click { fingers: 5 },
+            app: None,
+            action: Action::Disabled,
         },
         GestureRule {
             id: "2f_double_tap_smart_zoom".into(),

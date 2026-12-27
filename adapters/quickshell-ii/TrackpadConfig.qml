@@ -136,6 +136,8 @@ ContentPage {
             return g.direction === "in" ? "close_fullscreen" : "open_in_full";
         if (g.kind === "tap" || g.kind === "double_tap")
             return "touch_app";
+        if (g.kind === "click")
+            return "ads_click";
         if (g.kind === "hold")
             return "pan_tool";
         switch (g.direction) {
@@ -169,6 +171,8 @@ ContentPage {
         }
         if (g.kind === "tap")
             return `${fLabel} · ${Translation.tr("Tap")}`;
+        if (g.kind === "click")
+            return `${fLabel} · ${Translation.tr("Click")}`;
         if (g.kind === "double_tap")
             return `${fLabel} · ${Translation.tr("Double Tap")}`;
         if (g.kind === "hold")
@@ -1228,16 +1232,17 @@ ContentPage {
                                     { label: Translation.tr("Swipe"), value: "swipe" },
                                     { label: Translation.tr("Pinch"), value: "pinch" },
                                     { label: Translation.tr("Tap"), value: "tap" },
+                                    { label: Translation.tr("Click"), value: "click" },
                                     { label: Translation.tr("Double Tap"), value: "double_tap" },
                                     { label: Translation.tr("Hold"), value: "hold" }
                                 ]
                                 currentIndex: {
-                                    const kinds = ["swipe", "pinch", "tap", "double_tap", "hold"];
+                                    const kinds = ["swipe", "pinch", "tap", "click", "double_tap", "hold"];
                                     const i = kinds.indexOf(ruleCard.modelData.gesture.kind);
                                     return i >= 0 ? i : 0;
                                 }
                                 onActivated: idx => {
-                                    const kinds = ["swipe", "pinch", "tap", "double_tap", "hold"];
+                                    const kinds = ["swipe", "pinch", "tap", "click", "double_tap", "hold"];
                                     const kind = kinds[idx];
                                     const rid = ruleCard.modelData.id;
                                     Silkpad.updateConfig(c => {

@@ -116,6 +116,7 @@ enum Phase {
         start_us: u64,
         peak_fingers: u8,
         origin_centroid: (f64, f64),
+        origin_contacts: HashMap<i32, (f64, f64)>,
         max_move_mm: f64,
     },
     /// Single-finger cursor tracking (tracks early displacement so staggered 2-finger
@@ -175,10 +176,14 @@ enum Phase {
     /// Continuous 3/4/5-finger radial pinch/spread.
     Pinching {
         fingers: u8,
+        start_us: u64,
         origin_radius: f64,
         last_scale: f64,
+        min_scale: f64,
+        max_scale: f64,
         last_angle: f64,
         ema_dscale: f64,
+        fired: Option<PinchDirection>,
     },
     /// Post-gesture anti-bounce: ignore remaining fingers lifting unevenly until surface clears.
     LiftGuard {
@@ -394,20 +399,36 @@ impl Pipeline {
                     });
                     self.phase = Phase::Idle;
                 }
-                let btn = if cfg.pointer.clickfinger {
-                    match valid.len() {
-                        2 => MouseButton::Right,
-                        3 => MouseButton::Middle,
-                        _ => MouseButton::Left,
-                    }
+                if valid.len() >= 4 {
+                    // 4-finger / 5-finger physical click triggers a custom Click rule
+                    // without leaking a stray Left mouse button press!
+                    out.push(OutputEvent::GestureTriggered {
+                        trigger: GestureTrigger::Click {
+                            fingers: valid.len().min(5) as u8,
+                        },
+                        velocity_mm_s: 0.0,
+                        scale: 1.0,
+                    });
+                    self.phase = Phase::LiftGuard {
+                        until_us: t_us + cfg.palm.lift_guard_ms * 1000,
+                        saw_zero: false,
+                    };
                 } else {
-                    MouseButton::Left
-                };
-                self.pressed_button = Some(btn);
-                out.push(OutputEvent::PointerButton {
-                    button: btn,
-                    pressed: true,
-                });
+                    let btn = if cfg.pointer.clickfinger {
+                        match valid.len() {
+                            2 => MouseButton::Right,
+                            3 => MouseButton::Middle,
+                            _ => MouseButton::Left,
+                        }
+                    } else {
+                        MouseButton::Left
+                    };
+                    self.pressed_button = Some(btn);
+                    out.push(OutputEvent::PointerButton {
+                        button: btn,
+                        pressed: true,
+                    });
+                }
             } else if let Some(btn) = self.pressed_button.take() {
                 out.push(OutputEvent::PointerButton {
                     button: btn,
@@ -446,6 +467,7 @@ impl Pipeline {
                         start_us: t_us,
                         peak_fingers: n,
                         origin_centroid: centroid.unwrap_or((0.0, 0.0)),
+                        origin_contacts: contacts_map(&valid),
                         max_move_mm: 0.0,
                     }
                 }
@@ -518,6 +540,7 @@ impl Pipeline {
                         start_us: t_us,
                         peak_fingers: n,
                         origin_centroid: centroid.unwrap_or((0.0, 0.0)),
+                        origin_contacts: contacts_map(&valid),
                         max_move_mm: 0.0,
                     }
                 } else {
@@ -532,6 +555,7 @@ impl Pipeline {
                 start_us,
                 mut peak_fingers,
                 origin_centroid,
+                mut origin_contacts,
                 mut max_move_mm,
             } => {
                 if n == 0 {
@@ -540,9 +564,13 @@ impl Pipeline {
                     Phase::Idle
                 } else {
                     peak_fingers = peak_fingers.max(n);
+                    // Record each newly landed finger's own starting point so staggered
+                    // 2/3/4/5-finger landings NEVER create fake centroid-jump travel!
+                    for &c in &valid {
+                        origin_contacts.entry(c.id).or_insert((c.x, c.y));
+                    }
                     let cur = centroid.unwrap_or(origin_centroid);
-                    max_move_mm = max_move_mm
-                        .max((cur.0 - origin_centroid.0).hypot(cur.1 - origin_centroid.1));
+                    max_move_mm = max_move_mm.max(max_individual_travel(&origin_contacts, &valid));
                     let elapsed_ms = t_us.saturating_sub(start_us) / 1000;
 
                     // Short-circuit immediately for crisp response:
@@ -554,60 +582,85 @@ impl Pipeline {
                     let settled = elapsed_ms >= cfg.gestures.landing_settle_ms;
 
                     if fast_two_finger || fast_one_finger || settled || frame.button {
-                        self.scroll_filter.reset();
-                        self.swipe_filter.reset();
-                        self.pointer_filter.reset();
-                        match n {
-                            1 => {
-                                let mut early = (0.0, 0.0);
-                                if !click_guarded && cfg.pointer.enabled {
-                                    let (fdx, fdy) = self.pointer_filter.filter(dx_mm, dy_mm, dt_s);
-                                    let ramp = early_pointer_ramp(max_move_mm);
-                                    let (px, py) = pointer_delta_px(
-                                        fdx * ramp,
-                                        fdy * ramp,
-                                        dt_s,
-                                        &cfg.pointer,
-                                    );
-                                    if px.abs() > 1e-6 || py.abs() > 1e-6 {
-                                        early = (px, py);
-                                        out.push(OutputEvent::PointerMove { dx: px, dy: py });
+                        // If fingers already started lifting off a quick multi-finger tap
+                        // (n < peak_fingers with minimal travel), stay in tap-tracking until
+                        // surface clears instead of downgrading a 4F/5F tap into a 1F/2F click!
+                        let lifting_quick_tap = !frame.button
+                            && n < peak_fingers
+                            && peak_fingers >= 2
+                            && max_move_mm
+                                <= cfg.pointer.tap_max_move_mm
+                                    * if peak_fingers >= 4 { 1.8 } else { 1.0 }
+                            && elapsed_ms
+                                <= cfg.pointer.tap_timeout_ms
+                                    + if peak_fingers >= 4 { 70 } else { 0 };
+                        if lifting_quick_tap {
+                            Phase::Landing {
+                                start_us,
+                                peak_fingers,
+                                origin_centroid,
+                                origin_contacts,
+                                max_move_mm,
+                            }
+                        } else {
+                            self.scroll_filter.reset();
+                            self.swipe_filter.reset();
+                            self.pointer_filter.reset();
+                            match n {
+                                1 => {
+                                    let mut early = (0.0, 0.0);
+                                    if !click_guarded && cfg.pointer.enabled {
+                                        let (fdx, fdy) =
+                                            self.pointer_filter.filter(dx_mm, dy_mm, dt_s);
+                                        let ramp = early_pointer_ramp(max_move_mm);
+                                        let (px, py) = pointer_delta_px(
+                                            fdx * ramp,
+                                            fdy * ramp,
+                                            dt_s,
+                                            &cfg.pointer,
+                                        );
+                                        if px.abs() > 1e-6 || py.abs() > 1e-6 {
+                                            early = (px, py);
+                                            out.push(OutputEvent::PointerMove { dx: px, dy: py });
+                                        }
                                     }
-                                }
-                                Phase::Pointing {
-                                    start_us,
-                                    origin: origin_centroid,
-                                    max_move_mm,
-                                    early_px: early,
-                                }
-                            }
-                            2 => {
-                                let mut next = enter_two_finger(start_us, &valid);
-                                if fast_two_finger {
-                                    self.handle_two_finger(
-                                        &mut next, &valid, dx_mm, dy_mm, dt_s, t_us, cfg, &mut out,
-                                    );
-                                }
-                                next
-                            }
-                            3 => {
-                                if cfg.three_finger_drag.enabled {
-                                    Phase::ThreeFingerPending {
+                                    Phase::Pointing {
                                         start_us,
-                                        origin_centroid: cur,
-                                        max_move_mm: 0.0,
+                                        origin: origin_centroid,
+                                        max_move_mm,
+                                        early_px: early,
                                     }
-                                } else {
-                                    enter_multi_pending(3, start_us, &valid)
                                 }
+                                2 => {
+                                    let mut next = enter_two_finger(start_us, &valid);
+                                    if fast_two_finger {
+                                        self.handle_two_finger(
+                                            &mut next, &valid, dx_mm, dy_mm, dt_s, t_us, cfg,
+                                            &mut out,
+                                        );
+                                    }
+                                    next
+                                }
+                                3 => {
+                                    if cfg.three_finger_drag.enabled {
+                                        Phase::ThreeFingerPending {
+                                            start_us,
+                                            origin_centroid: cur,
+                                            max_move_mm: 0.0,
+                                        }
+                                    } else {
+                                        enter_multi_pending(3, start_us, &valid)
+                                    }
+                                }
+                                f => enter_multi_pending(f, start_us, &valid),
                             }
-                            f => enter_multi_pending(f, start_us, &valid),
                         }
                     } else {
                         Phase::Landing {
                             start_us,
                             peak_fingers,
                             origin_centroid,
+                            origin_contacts,
                             max_move_mm,
                         }
                     }
@@ -943,13 +996,59 @@ impl Pipeline {
                     }
                     Phase::Idle
                 } else if n > fingers {
-                    // Staggered landing added another finger (e.g. 4 → 5): promote cleanly!
+                    // Staggered landing or bunched 5-finger spread separating from 4 -> 5 contacts:
+                    // Preserve the earlier smaller origin_radius if fingers were already expanding!
                     self.swipe_filter.reset();
-                    enter_multi_pending(n, start_us, &valid)
+                    let cur = centroid.unwrap_or(origin_centroid);
+                    let new_radius = mean_radius(&valid, cur);
+                    let elapsed_us = t_us.saturating_sub(start_us);
+                    if elapsed_us <= 160_000
+                        && origin_radius > 5.0
+                        && new_radius > origin_radius * 1.08
+                    {
+                        let cur_angle = mean_angle_deg(&valid, cur);
+                        let scale = (new_radius / origin_radius).clamp(0.15, 4.0);
+                        out.push(OutputEvent::PinchBegin { fingers: n });
+                        out.push(OutputEvent::PinchUpdate {
+                            fingers: n,
+                            dx: 0.0,
+                            dy: 0.0,
+                            scale,
+                            delta_scale: scale - 1.0,
+                            rotation_deg: 0.0,
+                        });
+                        Phase::Pinching {
+                            fingers: n,
+                            start_us,
+                            origin_radius,
+                            last_scale: scale,
+                            min_scale: scale.min(1.0),
+                            max_scale: scale.max(1.0),
+                            last_angle: cur_angle,
+                            ema_dscale: (scale - 1.0) / dt_s,
+                            fired: None,
+                        }
+                    } else {
+                        let mut next = enter_multi_pending(n, start_us, &valid);
+                        if let Phase::MultiPending {
+                            origin_radius: ref mut nr,
+                            ..
+                        } = next
+                        {
+                            if elapsed_us <= 140_000 && origin_radius > 5.0 && *nr > origin_radius {
+                                *nr = origin_radius;
+                            }
+                        }
+                        next
+                    }
                 } else if n < fingers {
+                    let tap_timeout_us =
+                        (cfg.pointer.tap_timeout_ms + if fingers >= 4 { 70 } else { 0 }) * 1000;
+                    let tap_move_lim =
+                        cfg.pointer.tap_max_move_mm * if fingers >= 4 { 1.8 } else { 1.0 };
                     if !hold_fired
-                        && t_us.saturating_sub(start_us) <= cfg.pointer.tap_timeout_ms * 1000
-                        && max_move_mm <= cfg.pointer.tap_max_move_mm
+                        && t_us.saturating_sub(start_us) <= tap_timeout_us
+                        && max_move_mm <= tap_move_lim
                     {
                         Phase::MultiPending {
                             fingers,
@@ -972,7 +1071,8 @@ impl Pipeline {
                     let total_dx = cur.0 - origin_centroid.0;
                     let total_dy = cur.1 - origin_centroid.1;
                     let dist = total_dx.hypot(total_dy);
-                    max_move_mm = max_move_mm.max(dist);
+                    let mean_ind_travel = mean_individual_travel(&origin_contacts, &valid);
+                    max_move_mm = max_move_mm.max(mean_ind_travel);
 
                     let cur_radius = mean_radius(&valid, cur);
                     let scale = if origin_radius > 2.0 {
@@ -982,9 +1082,6 @@ impl Pipeline {
                     };
                     let dr = (cur_radius - origin_radius).abs();
                     let scale_delta = (scale - 1.0).abs();
-                    let mean_ind_travel = mean_individual_travel(&origin_contacts, &valid);
-                    // Coherence = 1.0 when all fingers translate in parallel (swipe),
-                    // low (< 0.65) or high |dr|/mean_travel when fingers pinch/spread toward thumb!
                     let radial_ratio = if mean_ind_travel > 0.5 {
                         dr / mean_ind_travel
                     } else {
@@ -992,12 +1089,11 @@ impl Pipeline {
                     };
 
                     let pinch_engaged = origin_radius > 5.0
-                        && (scale_delta >= 0.065 || dr >= 2.4)
-                        && radial_ratio >= 0.32;
-                    // Don't prematurely lock into Swipe while fingers are clearly changing radius!
+                        && (scale_delta >= 0.055 || dr >= 2.1)
+                        && radial_ratio >= 0.28;
                     let swipe_engaged = dist >= cfg.gestures.swipe_engage_mm
-                        && radial_ratio < 0.35
-                        && scale_delta < 0.075;
+                        && radial_ratio < 0.34
+                        && scale_delta < 0.07;
 
                     if pinch_engaged {
                         let cur_angle = mean_angle_deg(&valid, cur);
@@ -1012,10 +1108,14 @@ impl Pipeline {
                         });
                         Phase::Pinching {
                             fingers,
+                            start_us,
                             origin_radius,
                             last_scale: scale,
+                            min_scale: scale.min(1.0),
+                            max_scale: scale.max(1.0),
                             last_angle: cur_angle,
                             ema_dscale: (scale - 1.0) / dt_s,
+                            fired: None,
                         }
                     } else if swipe_engaged {
                         self.swipe_filter.reset();
@@ -1121,10 +1221,14 @@ impl Pipeline {
                         });
                         Phase::Pinching {
                             fingers,
+                            start_us,
                             origin_radius,
                             last_scale: scale,
+                            min_scale: scale.min(1.0),
+                            max_scale: scale.max(1.0),
                             last_angle: cur_angle,
                             ema_dscale: (scale - 1.0) / dt_s,
+                            fired: None,
                         }
                     } else {
                         let (fdx, fdy) = self.swipe_filter.filter(dx_mm, dy_mm, dt_s);
@@ -1246,12 +1350,23 @@ impl Pipeline {
             }
 
             Phase::Pinching {
-                fingers,
+                mut fingers,
+                start_us,
                 origin_radius,
                 mut last_scale,
+                mut min_scale,
+                mut max_scale,
                 mut last_angle,
                 mut ema_dscale,
+                mut fired,
             } => {
+                // Allow bunched 4-contact spread to cleanly promote to 5-finger Pinching
+                // without resetting origin_radius!
+                let promoted_to_5 =
+                    n > fingers && fired.is_none() && t_us.saturating_sub(start_us) <= 180_000;
+                if promoted_to_5 {
+                    fingers = n;
+                }
                 if n == fingers {
                     let cur = centroid.unwrap_or((0.0, 0.0));
                     let cur_radius = mean_radius(&valid, cur);
@@ -1262,6 +1377,8 @@ impl Pipeline {
                     ema_dscale += alpha * ((dscale / dt_s) - ema_dscale);
                     let rot = angle_diff_deg(cur_angle, last_angle);
                     last_scale = scale;
+                    min_scale = min_scale.min(scale);
+                    max_scale = max_scale.max(scale);
                     last_angle = cur_angle;
 
                     out.push(OutputEvent::PinchUpdate {
@@ -1272,24 +1389,86 @@ impl Pipeline {
                         delta_scale: dscale,
                         rotation_deg: rot,
                     });
-                    Phase::Pinching {
-                        fingers,
-                        origin_radius,
-                        last_scale,
-                        last_angle,
-                        ema_dscale,
-                    }
-                } else {
-                    let delta = last_scale - 1.0;
-                    let thr = cfg.gestures.pinch_commit_delta;
-                    let committed_dir =
-                        if delta <= -thr || (delta <= -thr * 0.55 && ema_dscale < -0.9) {
+
+                    // Live mid-gesture commit & latch for 4F/5F pinch/spread:
+                    // Fires immediately once the user clearly crosses threshold so it feels
+                    // crisp like macOS Launchpad/Show Desktop, and latches so finger lift
+                    // rebound can NEVER cancel or reverse-fire the opposite direction!
+                    if fired.is_none() {
+                        let base_thr = cfg.gestures.pinch_commit_delta;
+                        let eff_thr = if fingers >= 5 {
+                            (base_thr * 0.85).max(0.09)
+                        } else {
+                            base_thr
+                        };
+                        let live_dir = if scale <= 1.0 - eff_thr {
                             Some(PinchDirection::In)
-                        } else if delta >= thr || (delta >= thr * 0.55 && ema_dscale > 0.9) {
+                        } else if scale >= 1.0 + eff_thr {
                             Some(PinchDirection::Out)
                         } else {
                             None
                         };
+                        if let Some(dir) = live_dir {
+                            fired = Some(dir);
+                            out.push(OutputEvent::GestureTriggered {
+                                trigger: GestureTrigger::Pinch {
+                                    fingers,
+                                    direction: dir,
+                                },
+                                velocity_mm_s: ema_dscale.abs() * 100.0,
+                                scale,
+                            });
+                        }
+                    }
+
+                    Phase::Pinching {
+                        fingers,
+                        start_us,
+                        origin_radius,
+                        last_scale,
+                        min_scale,
+                        max_scale,
+                        last_angle,
+                        ema_dscale,
+                        fired,
+                    }
+                } else {
+                    let committed_dir = if let Some(already) = fired {
+                        Some(already)
+                    } else {
+                        let base_thr = cfg.gestures.pinch_commit_delta;
+                        let eff_thr = if fingers >= 5 {
+                            (base_thr * 0.85).max(0.09)
+                        } else {
+                            base_thr
+                        };
+                        let in_peak = 1.0 - min_scale;
+                        let out_peak = max_scale - 1.0;
+                        let dir = if in_peak >= out_peak
+                            && (in_peak >= eff_thr
+                                || (in_peak >= eff_thr * 0.55 && ema_dscale < -0.7))
+                        {
+                            Some(PinchDirection::In)
+                        } else if out_peak > in_peak
+                            && (out_peak >= eff_thr
+                                || (out_peak >= eff_thr * 0.55 && ema_dscale > 0.7))
+                        {
+                            Some(PinchDirection::Out)
+                        } else {
+                            None
+                        };
+                        if let Some(d) = dir {
+                            out.push(OutputEvent::GestureTriggered {
+                                trigger: GestureTrigger::Pinch {
+                                    fingers,
+                                    direction: d,
+                                },
+                                velocity_mm_s: ema_dscale.abs() * 100.0,
+                                scale: last_scale,
+                            });
+                        }
+                        dir
+                    };
 
                     out.push(OutputEvent::PinchEnd {
                         fingers,
@@ -1297,16 +1476,6 @@ impl Pipeline {
                         final_scale: last_scale,
                         direction: committed_dir,
                     });
-                    if let Some(dir) = committed_dir {
-                        out.push(OutputEvent::GestureTriggered {
-                            trigger: GestureTrigger::Pinch {
-                                fingers,
-                                direction: dir,
-                            },
-                            velocity_mm_s: ema_dscale.abs() * 100.0,
-                            scale: last_scale,
-                        });
-                    }
 
                     if n == 0 {
                         Phase::Idle
@@ -1453,7 +1622,9 @@ impl Pipeline {
         out: &mut Vec<OutputEvent>,
     ) {
         let dur_ms = t_us.saturating_sub(start_us) / 1000;
-        if dur_ms > cfg.pointer.tap_timeout_ms || max_move_mm > cfg.pointer.tap_max_move_mm {
+        let max_dur = cfg.pointer.tap_timeout_ms + if fingers >= 4 { 70 } else { 0 };
+        let max_move = cfg.pointer.tap_max_move_mm * if fingers >= 4 { 1.8 } else { 1.0 };
+        if dur_ms > max_dur || max_move_mm > max_move {
             return;
         }
         match fingers {
@@ -1618,6 +1789,20 @@ fn enter_two_finger(start_us: u64, valid: &[Contact]) -> Phase {
         last_scale: 1.0,
         last_angle: two_finger_angle_deg(valid),
     }
+}
+
+fn contacts_map(valid: &[Contact]) -> HashMap<i32, (f64, f64)> {
+    valid.iter().map(|c| (c.id, (c.x, c.y))).collect()
+}
+
+fn max_individual_travel(origins: &HashMap<i32, (f64, f64)>, cur: &[Contact]) -> f64 {
+    cur.iter()
+        .filter_map(|c| {
+            origins
+                .get(&c.id)
+                .map(|&(ox, oy)| (c.x - ox).hypot(c.y - oy))
+        })
+        .fold(0.0_f64, f64::max)
 }
 
 fn enter_multi_pending(fingers: u8, start_us: u64, valid: &[Contact]) -> Phase {
@@ -2069,23 +2254,32 @@ mod tests {
                 ],
             )
         };
-        p.process(&mk4_r(0, 30.0), &cfg);
-        p.process(&mk4_r(30, 30.0), &cfg);
-        p.process(&mk4_r(45, 25.0), &cfg);
-        p.process(&mk4_r(60, 20.0), &cfg);
-        let evs = p.process(&mk_frame(75, &[]), &cfg);
-        assert!(
-            evs.iter().any(|e| matches!(
-                e,
-                OutputEvent::GestureTriggered {
-                    trigger: GestureTrigger::Pinch {
-                        fingers: 4,
-                        direction: PinchDirection::In
-                    },
-                    ..
-                }
-            )),
-            "expected 4-finger pinch in, got {evs:?}"
+        let mut all_evs = Vec::new();
+        all_evs.extend(p.process(&mk4_r(0, 30.0), &cfg));
+        all_evs.extend(p.process(&mk4_r(30, 30.0), &cfg));
+        all_evs.extend(p.process(&mk4_r(45, 25.0), &cfg));
+        all_evs.extend(p.process(&mk4_r(60, 20.0), &cfg));
+        // Slight rebound before lifting must NOT cancel or fire Pinch Out!
+        all_evs.extend(p.process(&mk4_r(68, 26.0), &cfg));
+        all_evs.extend(p.process(&mk_frame(75, &[]), &cfg));
+        let pinch_in_count = all_evs
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    OutputEvent::GestureTriggered {
+                        trigger: GestureTrigger::Pinch {
+                            fingers: 4,
+                            direction: PinchDirection::In
+                        },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            pinch_in_count, 1,
+            "expected exactly 1 live 4F pinch-in trigger, got {all_evs:?}"
         );
     }
 
@@ -2181,25 +2375,34 @@ mod tests {
             )
         };
 
-        p.process(&mk5(0, 0.0), &cfg);
-        p.process(&mk5(32, 0.02), &cfg);
+        let mut all_evs = Vec::new();
+        all_evs.extend(p.process(&mk5(0, 0.0), &cfg));
+        all_evs.extend(p.process(&mk5(32, 0.02), &cfg));
         for i in 1..=8u64 {
-            p.process(&mk5(32 + i * 12, (i as f64) * 0.09), &cfg);
+            all_evs.extend(p.process(&mk5(32 + i * 12, (i as f64) * 0.09), &cfg));
         }
-        let end_evs = p.process(&mk_frame(150, &[]), &cfg);
-        assert!(
-            end_evs.iter().any(|e| matches!(
-                e,
-                OutputEvent::GestureTriggered {
-                    trigger: GestureTrigger::Pinch {
-                        fingers: 5,
-                        direction: PinchDirection::In
-                    },
-                    ..
-                }
-            )),
-            "expected 5-finger thumb-fixed pinch-in trigger, got {end_evs:?}"
+        // Slight hand relaxation right before lift must NOT cancel or reverse-fire!
+        all_evs.extend(p.process(&mk5(140, 0.45), &cfg));
+        all_evs.extend(p.process(&mk_frame(150, &[]), &cfg));
+        let triggers: Vec<_> = all_evs
+            .iter()
+            .filter(|e| matches!(e, OutputEvent::GestureTriggered { .. }))
+            .collect();
+        assert_eq!(
+            triggers.len(),
+            1,
+            "expected single latched 5F pinch-in, got {triggers:?}"
         );
+        assert!(matches!(
+            triggers[0],
+            OutputEvent::GestureTriggered {
+                trigger: GestureTrigger::Pinch {
+                    fingers: 5,
+                    direction: PinchDirection::In
+                },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -2348,6 +2551,145 @@ mod tests {
         assert!(
             max_jump < 6.0,
             "peel-off frame emitted huge scroll jump: {max_jump} px ({evs:?})"
+        );
+    }
+
+    #[test]
+    fn five_finger_spread_out_from_merged_four_fingers_triggers_cleanly() {
+        let mut p = Pipeline::new(mt1_geo());
+        let cfg = Config::macos_defaults();
+
+        let mut all_evs = Vec::new();
+        // Bunched hand starts with 4 distinct contacts (2 fingertips merged initially, r=14mm)
+        let mk4_r = |t_ms: u64, r: f64| {
+            mk_frame(
+                t_ms,
+                &[
+                    (1, 60.0 - r, 55.0),
+                    (2, 60.0 + r, 55.0),
+                    (3, 60.0, 55.0 - r),
+                    (4, 60.0, 55.0 + r),
+                ],
+            )
+        };
+        let mk5_r = |t_ms: u64, r: f64| {
+            mk_frame(
+                t_ms,
+                &[
+                    (1, 60.0 - r, 55.0),
+                    (2, 60.0 + r, 55.0),
+                    (3, 60.0, 55.0 - r),
+                    (4, 60.0, 55.0 + r),
+                    (5, 60.0 + r * 0.7, 55.0 - r * 0.7),
+                ],
+            )
+        };
+        all_evs.extend(p.process(&mk4_r(0, 14.0), &cfg));
+        all_evs.extend(p.process(&mk4_r(32, 14.5), &cfg));
+        // Fingers spread and split into 5 distinct contacts
+        all_evs.extend(p.process(&mk5_r(50, 16.5), &cfg));
+        all_evs.extend(p.process(&mk5_r(70, 20.0), &cfg));
+        all_evs.extend(p.process(&mk_frame(90, &[]), &cfg));
+
+        assert!(
+            all_evs.iter().any(|e| matches!(
+                e,
+                OutputEvent::GestureTriggered {
+                    trigger: GestureTrigger::Pinch {
+                        fingers: 5,
+                        direction: PinchDirection::Out
+                    },
+                    ..
+                }
+            )),
+            "expected 5F spread-out from merged 4F start, got {all_evs:?}"
+        );
+    }
+
+    #[test]
+    fn five_finger_swipes_and_four_five_finger_taps_and_clicks_work() {
+        let cfg = Config::macos_defaults();
+
+        // 5-finger swipe UP
+        let mut p = Pipeline::new(mt1_geo());
+        let mk5_y = |t_ms: u64, dy: f64| {
+            mk_frame(
+                t_ms,
+                &[
+                    (1, 20.0, 75.0 + dy),
+                    (2, 40.0, 55.0 + dy),
+                    (3, 60.0, 50.0 + dy),
+                    (4, 80.0, 55.0 + dy),
+                    (5, 100.0, 65.0 + dy),
+                ],
+            )
+        };
+        p.process(&mk5_y(0, 0.0), &cfg);
+        p.process(&mk5_y(32, -0.2), &cfg);
+        for i in 1..=10u64 {
+            p.process(&mk5_y(32 + i * 11, -(i as f64) * 2.2), &cfg);
+        }
+        let swipe_end = p.process(&mk_frame(160, &[]), &cfg);
+        assert!(
+            swipe_end.iter().any(|e| matches!(
+                e,
+                OutputEvent::GestureTriggered {
+                    trigger: GestureTrigger::Swipe {
+                        fingers: 5,
+                        direction: SwipeDirection::Up
+                    },
+                    ..
+                }
+            )),
+            "expected 5F swipe up, got {swipe_end:?}"
+        );
+
+        // Staggered 4-finger light tap (lands 1 -> 2 -> 4 over 25ms, lifts unevenly)
+        let mut p2 = Pipeline::new(mt1_geo());
+        p2.process(&mk_frame(0, &[(1, 30.0, 50.0)]), &cfg);
+        p2.process(&mk_frame(12, &[(1, 30.1, 50.0), (2, 50.0, 48.0)]), &cfg);
+        p2.process(
+            &mk_frame(
+                24,
+                &[
+                    (1, 30.2, 50.1),
+                    (2, 50.1, 48.0),
+                    (3, 70.0, 48.0),
+                    (4, 90.0, 52.0),
+                ],
+            ),
+            &cfg,
+        );
+        p2.process(&mk_frame(70, &[(1, 30.2, 50.1), (4, 90.0, 52.0)]), &cfg);
+        let tap4 = p2.process(&mk_frame(85, &[]), &cfg);
+        assert!(
+            tap4.iter().any(|e| matches!(
+                e,
+                OutputEvent::GestureTriggered {
+                    trigger: GestureTrigger::Tap { fingers: 4 },
+                    ..
+                }
+            )),
+            "expected staggered 4F tap, got {tap4:?}"
+        );
+
+        // 5-finger physical click triggers Click { fingers: 5 } without leaking BTN_LEFT!
+        let mut p3 = Pipeline::new(mt1_geo());
+        let mut f = mk5_y(0, 0.0);
+        f.button = true;
+        let click5 = p3.process(&f, &cfg);
+        assert!(click5.iter().any(|e| matches!(
+            e,
+            OutputEvent::GestureTriggered {
+                trigger: GestureTrigger::Click { fingers: 5 },
+                ..
+            }
+        )));
+        assert!(
+            !click5
+                .iter()
+                .any(|e| matches!(e, OutputEvent::PointerButton { .. })),
+            "5F physical click should not leak mouse button press: {click5:?}"
         );
     }
 }

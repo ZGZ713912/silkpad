@@ -228,6 +228,7 @@ fn trigger_label(t: &GestureTrigger) -> String {
             format!("{fingers}F Pinch {direction:?}")
         }
         GestureTrigger::Tap { fingers } => format!("{fingers}F Tap"),
+        GestureTrigger::Click { fingers } => format!("{fingers}F Click"),
         GestureTrigger::DoubleTap { fingers } => format!("{fingers}F Double-Tap"),
         GestureTrigger::Hold { fingers } => format!("{fingers}F Hold"),
     }
