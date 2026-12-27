@@ -98,7 +98,7 @@ Singleton {
                 lift_guard_ms: 75
             },
             gestures: {
-                landing_settle_ms: 26,
+                landing_settle_ms: 28,
                 swipe_engage_mm: 2.2,
                 swipe_commit_mm: 16.0,
                 flick_velocity_mm_s: 155.0,

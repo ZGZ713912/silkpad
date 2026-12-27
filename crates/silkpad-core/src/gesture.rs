@@ -118,11 +118,13 @@ enum Phase {
         origin_centroid: (f64, f64),
         max_move_mm: f64,
     },
-    /// Single-finger cursor tracking.
+    /// Single-finger cursor tracking (tracks early displacement so staggered 2-finger
+    /// landings within ~115ms cleanly roll back stray cursor drift).
     Pointing {
         start_us: u64,
         origin: (f64, f64),
         max_move_mm: f64,
+        early_px: (f64, f64),
     },
     /// Two-finger touch: zero-deadzone scroll or pinch-to-zoom.
     TwoFinger {
@@ -208,7 +210,7 @@ impl Pipeline {
             geometry,
             palm: PalmFilter::default(),
             inertia: Inertia::default(),
-            scroll_filter: MotionFilter::new(4.5, 0.09, 0.28),
+            scroll_filter: MotionFilter::new(3.2, 0.07, 0.30).with_slew_limit(true),
             swipe_filter: MotionFilter::new(5.5, 0.12, 0.16),
             pointer_filter: MotionFilter::new(7.0, 0.14, 0.10),
             phase: Phase::Idle,
@@ -437,6 +439,7 @@ impl Pipeline {
                         start_us: t_us,
                         origin: centroid.unwrap_or((0.0, 0.0)),
                         max_move_mm: 0.0,
+                        early_px: (0.0, 0.0),
                     }
                 } else {
                     Phase::Landing {
@@ -480,6 +483,7 @@ impl Pipeline {
                                 start_us: t_us,
                                 origin: centroid.unwrap_or((0.0, 0.0)),
                                 max_move_mm: 0.0,
+                                early_px: (0.0, 0.0),
                             }
                         } else {
                             enter_two_finger(t_us, &valid)
@@ -543,10 +547,10 @@ impl Pipeline {
 
                     // Short-circuit immediately for crisp response:
                     // - 2 fingers moving immediately past noise floor → zero-deadzone scroll!
-                    // - 1 finger moving > 0.9mm → instant cursor tracking!
+                    // - 1 finger moving > 1.6mm → instant cursor tracking (leaves room for staggered 2F landing)!
                     // - settle window elapsed → lock in finger count!
                     let fast_two_finger = n == 2 && dx_mm.hypot(dy_mm) > 0.32 && elapsed_ms >= 10;
-                    let fast_one_finger = n == 1 && max_move_mm > 0.9;
+                    let fast_one_finger = n == 1 && max_move_mm > 1.6;
                     let settled = elapsed_ms >= cfg.gestures.landing_settle_ms;
 
                     if fast_two_finger || fast_one_finger || settled || frame.button {
@@ -555,10 +559,18 @@ impl Pipeline {
                         self.pointer_filter.reset();
                         match n {
                             1 => {
+                                let mut early = (0.0, 0.0);
                                 if !click_guarded && cfg.pointer.enabled {
                                     let (fdx, fdy) = self.pointer_filter.filter(dx_mm, dy_mm, dt_s);
-                                    let (px, py) = pointer_delta_px(fdx, fdy, dt_s, &cfg.pointer);
+                                    let ramp = early_pointer_ramp(max_move_mm);
+                                    let (px, py) = pointer_delta_px(
+                                        fdx * ramp,
+                                        fdy * ramp,
+                                        dt_s,
+                                        &cfg.pointer,
+                                    );
                                     if px.abs() > 1e-6 || py.abs() > 1e-6 {
+                                        early = (px, py);
                                         out.push(OutputEvent::PointerMove { dx: px, dy: py });
                                     }
                                 }
@@ -566,6 +578,7 @@ impl Pipeline {
                                     start_us,
                                     origin: origin_centroid,
                                     max_move_mm,
+                                    early_px: early,
                                 }
                             }
                             2 => {
@@ -605,6 +618,7 @@ impl Pipeline {
                 start_us,
                 origin,
                 mut max_move_mm,
+                mut early_px,
             } => {
                 if n == 0 {
                     if self.pressed_button.is_none() {
@@ -614,10 +628,22 @@ impl Pipeline {
                 } else if n == 1 {
                     let cur = valid[0];
                     max_move_mm = max_move_mm.max((cur.x - origin.0).hypot(cur.y - origin.1));
+                    let elapsed_ms = t_us.saturating_sub(start_us) / 1000;
                     if !click_guarded && cfg.pointer.enabled {
                         let (fdx, fdy) = self.pointer_filter.filter(dx_mm, dy_mm, dt_s);
-                        let (px, py) = pointer_delta_px(fdx, fdy, dt_s, &cfg.pointer);
+                        let ramp = if elapsed_ms < 110 && max_move_mm < 4.0 {
+                            early_pointer_ramp(max_move_mm)
+                        } else {
+                            1.0
+                        };
+                        let (px, py) = pointer_delta_px(fdx * ramp, fdy * ramp, dt_s, &cfg.pointer);
                         if px.abs() > 1e-6 || py.abs() > 1e-6 {
+                            if elapsed_ms <= 125 && max_move_mm <= 5.0 {
+                                early_px.0 += px;
+                                early_px.1 += py;
+                            } else {
+                                early_px = (0.0, 0.0);
+                            }
                             out.push(OutputEvent::PointerMove { dx: px, dy: py });
                         }
                     }
@@ -625,6 +651,7 @@ impl Pipeline {
                         start_us,
                         origin,
                         max_move_mm,
+                        early_px,
                     }
                 } else if self.pressed_button.is_some() {
                     // Holding physical click while a 2nd finger drags (macOS click-and-drag!):
@@ -639,19 +666,34 @@ impl Pipeline {
                         start_us,
                         origin,
                         max_move_mm: max_move_mm + 10.0,
-                    }
-                } else if n == 2 {
-                    self.scroll_filter.reset();
-                    enter_two_finger(t_us, &valid)
-                } else if n == 3 && cfg.three_finger_drag.enabled {
-                    Phase::ThreeFingerPending {
-                        start_us: t_us,
-                        origin_centroid: centroid.unwrap_or((0.0, 0.0)),
-                        max_move_mm: 0.0,
+                        early_px: (0.0, 0.0),
                     }
                 } else {
-                    self.swipe_filter.reset();
-                    enter_multi_pending(n, t_us, &valid)
+                    // Staggered multi-finger landing: if a 2nd/3rd/4th finger arrived within 125ms
+                    // after minimal 1-finger drift, roll back the tiny stray cursor flash cleanly!
+                    let elapsed_ms = t_us.saturating_sub(start_us) / 1000;
+                    if elapsed_ms <= 125
+                        && max_move_mm <= 5.0
+                        && (early_px.0.abs() > 0.25 || early_px.1.abs() > 0.25)
+                    {
+                        out.push(OutputEvent::PointerMove {
+                            dx: -early_px.0,
+                            dy: -early_px.1,
+                        });
+                    }
+                    if n == 2 {
+                        self.scroll_filter.reset();
+                        enter_two_finger(t_us, &valid)
+                    } else if n == 3 && cfg.three_finger_drag.enabled {
+                        Phase::ThreeFingerPending {
+                            start_us: t_us,
+                            origin_centroid: centroid.unwrap_or((0.0, 0.0)),
+                            max_move_mm: 0.0,
+                        }
+                    } else {
+                        self.swipe_filter.reset();
+                        enter_multi_pending(n, t_us, &valid)
+                    }
                 }
             }
 
@@ -1376,13 +1418,16 @@ impl Pipeline {
             return;
         }
 
-        // Zero-deadzone scroll with One-Euro + sign-cancelling micro-tremor noise gate:
-        // Stationary fingers produce 0.0 output (no jitter!), while intentional slow motion
-        // starts at ~0.28 mm (5x more sensitive than libinput) with zero jump.
+        // Zero-deadzone scroll with peel-off consensus + One-Euro + slew-rate limiter:
+        // 1) Rejects single-finger capacitive peel-off jumps (shrinking contact ellipse or
+        //    one finger twitching wildly at the end of a scroll while the other stays calm).
+        // 2) Eliminates stationary jitter & breakout jumps while starting smoothly at ~0.30 mm.
         let likely_pinching =
             cfg.scroll.two_finger_pinch_zoom && opposite_motion && dx_mm.hypot(dy_mm) < 0.25;
         if !likely_pinching {
-            let (fdx, fdy) = self.scroll_filter.filter(dx_mm, dy_mm, dt_s);
+            let (cdx, cdy) =
+                two_finger_scroll_consensus(&self.prev_contacts, valid, *scrolled, dx_mm, dy_mm);
+            let (fdx, fdy) = self.scroll_filter.filter(cdx, cdy, dt_s);
             if fdx.abs() > 1e-6 || fdy.abs() > 1e-6 {
                 let (sx, sy) = scroll_delta_px(fdx, fdy, &cfg.scroll);
                 if sx.abs() > 1e-6 || sy.abs() > 1e-6 {
@@ -1616,6 +1661,85 @@ fn mean_pos(contacts: &[Contact]) -> Option<(f64, f64)> {
         .iter()
         .fold((0.0, 0.0), |(x, y), c| (x + c.x, y + c.y));
     Some((sx / n, sy / n))
+}
+
+fn early_pointer_ramp(travel_mm: f64) -> f64 {
+    let t = (travel_mm / 3.0).clamp(0.0, 1.0);
+    0.30 + 0.70 * (t * t * (3.0 - 2.0 * t))
+}
+
+fn is_peeling_off(prev: &Contact, cur: &Contact) -> bool {
+    // Magic Trackpad fingertips shrink rapidly in major/minor on the last 1-2 frames
+    // before losing capacitive contact, causing bogus centroid snaps.
+    let major_drop = prev.major > 120 && cur.major < (prev.major * 68) / 100;
+    let minor_drop = prev.minor > 90 && cur.minor < (prev.minor * 65) / 100;
+    let tiny_shrinking = (cur.major > 0 && cur.major < 95 && cur.major < prev.major)
+        || (cur.minor > 0 && cur.minor < 75 && cur.minor < prev.minor);
+    major_drop || minor_drop || tiny_shrinking
+}
+
+/// Peel-off-resistant 2-finger scroll delta:
+/// - Ignores contacts actively peeling off the glass (shrinking ellipse right before lift)
+/// - When one finger twitches/snaps >2.4x farther than the other finger (or reverses),
+///   uses the calmer finger's consensus instead of letting a single-finger glitch jump the page!
+fn two_finger_scroll_consensus(
+    prev: &HashMap<i32, Contact>,
+    valid: &[Contact],
+    already_scrolling: bool,
+    fallback_dx: f64,
+    fallback_dy: f64,
+) -> (f64, f64) {
+    if valid.len() != 2 {
+        return (fallback_dx, fallback_dy);
+    }
+    let (Some(p0), Some(p1)) = (prev.get(&valid[0].id), prev.get(&valid[1].id)) else {
+        return (fallback_dx, fallback_dy);
+    };
+
+    let peel0 = is_peeling_off(p0, &valid[0]);
+    let peel1 = is_peeling_off(p1, &valid[1]);
+    let d0 = (valid[0].x - p0.x, valid[0].y - p0.y);
+    let d1 = (valid[1].x - p1.x, valid[1].y - p1.y);
+
+    if peel0 && peel1 {
+        // Both fingers are lifting off the glass: suppress tail snap completely.
+        return (0.0, 0.0);
+    }
+    if peel0 {
+        return d1;
+    }
+    if peel1 {
+        return d0;
+    }
+
+    let m0 = d0.0.hypot(d0.1);
+    let m1 = d1.0.hypot(d1.1);
+    let big = m0.max(m1);
+    let small = m0.min(m1);
+
+    // If one finger suddenly glitches/snaps much farther than the other during scroll
+    // (classic end-of-scroll lift jitter), bias strongly toward the calmer finger!
+    if big > 0.75 && (small < 0.05 || big > small * 2.4) {
+        let calm = if m0 <= m1 { d0 } else { d1 };
+        if already_scrolling {
+            return (calm.0 * 0.85, calm.1 * 0.85);
+        }
+        return calm;
+    }
+
+    // Component-wise consensus: if the two fingers disagree in sign along an axis while
+    // scrolling (micro-rotation / lift wobble), dampen that axis instead of jumping.
+    let cx = if d0.0 * d1.0 < 0.0 {
+        0.0
+    } else {
+        0.5 * (d0.0 + d1.0)
+    };
+    let cy = if d0.1 * d1.1 < 0.0 {
+        0.0
+    } else {
+        0.5 * (d0.1 + d1.1)
+    };
+    (cx, cy)
 }
 
 fn matched_centroid_delta(prev: &HashMap<i32, Contact>, cur: &[Contact]) -> (f64, f64) {
@@ -2130,6 +2254,100 @@ mod tests {
                 }
             )),
             "slow 4-finger swipe should commit cleanly, got {end:?}"
+        );
+    }
+
+    #[test]
+    fn staggered_two_finger_landing_rolls_back_stray_cursor_move() {
+        let mut p = Pipeline::new(mt1_geo());
+        let cfg = Config::macos_defaults();
+
+        let mut net_px = (0.0, 0.0);
+        let track = |evs: &[OutputEvent], acc: &mut (f64, f64)| {
+            for e in evs {
+                if let OutputEvent::PointerMove { dx, dy } = e {
+                    acc.0 += dx;
+                    acc.1 += dy;
+                }
+            }
+        };
+
+        // Finger 1 lands at t=0 and drifts slightly over 65ms before Finger 2 arrives!
+        track(
+            &p.process(&mk_frame(0, &[(1, 40.0, 50.0)]), &cfg),
+            &mut net_px,
+        );
+        track(
+            &p.process(&mk_frame(40, &[(1, 40.6, 49.4)]), &cfg),
+            &mut net_px,
+        );
+        track(
+            &p.process(&mk_frame(55, &[(1, 41.3, 48.8)]), &cfg),
+            &mut net_px,
+        );
+        // Finger 2 lands staggered at t=70ms -> stray cursor movement must roll back to ~0!
+        track(
+            &p.process(&mk_frame(70, &[(1, 41.3, 48.8), (2, 62.0, 49.0)]), &cfg),
+            &mut net_px,
+        );
+        assert!(
+            net_px.0.abs() < 1e-6 && net_px.1.abs() < 1e-6,
+            "staggered 2F landing left stray cursor offset: {net_px:?}"
+        );
+    }
+
+    #[test]
+    fn two_finger_peel_off_spike_at_end_of_scroll_is_suppressed() {
+        let mut p = Pipeline::new(mt1_geo());
+        let cfg = Config::macos_defaults();
+
+        let mk2_sized = |t_ms: u64, y0: f64, maj0: i32, y1: f64, maj1: i32| Frame {
+            t_us: t_ms * 1000,
+            contacts: vec![
+                Contact {
+                    id: 1,
+                    slot: 0,
+                    x: 40.0,
+                    y: y0,
+                    major: maj0,
+                    minor: maj0 * 3 / 4,
+                    orientation: 0,
+                },
+                Contact {
+                    id: 2,
+                    slot: 1,
+                    x: 62.0,
+                    y: y1,
+                    major: maj1,
+                    minor: maj1 * 3 / 4,
+                    orientation: 0,
+                },
+            ],
+            button: false,
+            resync: false,
+        };
+
+        // Smooth steady scroll upward (~0.4mm/frame)
+        p.process(&mk2_sized(0, 50.0, 320, 50.0, 320), &cfg);
+        let mut last_y = 50.0;
+        for i in 1..=8u64 {
+            last_y -= 0.4;
+            p.process(&mk2_sized(i * 11, last_y, 320, last_y, 320), &cfg);
+        }
+
+        // Peel-off frame: finger 1 shrinks (320 -> 140) and snaps +5.0mm wildly,
+        // while finger 2 stays calm (moves -0.1mm).
+        let evs = p.process(&mk2_sized(99, last_y + 5.0, 140, last_y - 0.1, 315), &cfg);
+        let max_jump = evs
+            .iter()
+            .filter_map(|e| match e {
+                OutputEvent::Scroll { dy, .. } => Some(dy.abs()),
+                _ => None,
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_jump < 6.0,
+            "peel-off frame emitted huge scroll jump: {max_jump} px ({evs:?})"
         );
     }
 }

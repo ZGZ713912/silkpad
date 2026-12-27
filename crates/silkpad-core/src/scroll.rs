@@ -35,10 +35,12 @@ pub struct MotionFilter {
     min_cutoff_hz: f64,
     beta: f64,
     rest_gate_mm: f64,
+    slew_limit: bool,
     vel_x: f64,
     vel_y: f64,
     acc_x: f64,
     acc_y: f64,
+    last_step_mm: f64,
     engaged: bool,
 }
 
@@ -48,12 +50,19 @@ impl MotionFilter {
             min_cutoff_hz,
             beta,
             rest_gate_mm,
+            slew_limit: false,
             vel_x: 0.0,
             vel_y: 0.0,
             acc_x: 0.0,
             acc_y: 0.0,
+            last_step_mm: 0.0,
             engaged: false,
         }
+    }
+
+    pub fn with_slew_limit(mut self, enabled: bool) -> Self {
+        self.slew_limit = enabled;
+        self
     }
 
     pub fn reset(&mut self) {
@@ -61,33 +70,55 @@ impl MotionFilter {
         self.vel_y = 0.0;
         self.acc_x = 0.0;
         self.acc_y = 0.0;
+        self.last_step_mm = 0.0;
         self.engaged = false;
     }
 
     /// Filter a raw physical displacement `(dx_mm, dy_mm)` over `dt_s` seconds.
     pub fn filter(&mut self, dx_mm: f64, dy_mm: f64, dt_s: f64) -> (f64, f64) {
         let dt = dt_s.clamp(0.002, 0.08);
+        let raw_mag = dx_mm.hypot(dy_mm);
+
+        // Slew-rate / spike limiter (scroll only): prevent a single corrupted BT/peel-off
+        // frame from emitting a sudden huge jump while keeping smooth fast flicks responsive.
+        let (dx_mm, dy_mm) = if self.slew_limit && self.engaged && raw_mag > 0.0 {
+            let max_step = (self.last_step_mm * 1.75 + 0.95).max(1.35);
+            if raw_mag > max_step {
+                let s = max_step / raw_mag;
+                (dx_mm * s, dy_mm * s)
+            } else {
+                (dx_mm, dy_mm)
+            }
+        } else if self.slew_limit && !self.engaged && raw_mag > 1.8 {
+            // Soft-cap the very first scroll frame if a burst packet arrives right on landing.
+            let s = 1.8 / raw_mag;
+            (dx_mm * s, dy_mm * s)
+        } else {
+            (dx_mm, dy_mm)
+        };
+
         let raw_vx = dx_mm / dt;
         let raw_vy = dy_mm / dt;
 
-        // Smooth velocity estimate (derivative cutoff ~12 Hz).
-        let alpha_d = smoothing_alpha(dt, 12.0);
+        // Smooth velocity estimate (derivative cutoff ~10 Hz).
+        let alpha_d = smoothing_alpha(dt, 10.0);
         self.vel_x += alpha_d * (raw_vx - self.vel_x);
         self.vel_y += alpha_d * (raw_vy - self.vel_y);
 
         let speed = self.vel_x.hypot(self.vel_y);
 
-        // If motion stops completely (< 2.5 mm/s), gently re-engage stationary noise gate
-        // so resting fingers NEVER jitter.
-        if speed < 2.5 && dx_mm.hypot(dy_mm) < self.rest_gate_mm * 0.65 {
+        // If motion stops completely (< 3.5 mm/s), gently re-engage stationary noise gate
+        // so resting or decelerating fingers at the end of a scroll NEVER jitter.
+        if speed < 3.5 && dx_mm.hypot(dy_mm) < self.rest_gate_mm * 0.70 {
             self.engaged = false;
+            self.last_step_mm *= 0.5;
             // Sign-cancelling micro-accumulator: alternating +0.05/-0.05 cancels to 0,
             // while consistent slow creeping sums smoothly past rest_gate_mm.
             if self.acc_x * dx_mm < 0.0 {
-                self.acc_x *= 0.25;
+                self.acc_x *= 0.2;
             }
             if self.acc_y * dy_mm < 0.0 {
-                self.acc_y *= 0.25;
+                self.acc_y *= 0.2;
             }
             self.acc_x += dx_mm;
             self.acc_y += dy_mm;
@@ -96,11 +127,12 @@ impl MotionFilter {
             if acc_mag < self.rest_gate_mm {
                 return (0.0, 0.0);
             }
-            // Crossed noise floor intentionally -> release excess smoothly without jump!
-            let excess = (acc_mag - self.rest_gate_mm * 0.5) / acc_mag;
+            // Crossed noise floor intentionally -> release ONLY the excess smoothly (no jump!).
+            let excess = (acc_mag - self.rest_gate_mm * 0.65) / acc_mag;
             let out = (self.acc_x * excess, self.acc_y * excess);
             self.acc_x = 0.0;
             self.acc_y = 0.0;
+            self.last_step_mm = out.0.hypot(out.1);
             self.engaged = true;
             return out;
         }
@@ -108,10 +140,10 @@ impl MotionFilter {
         if !self.engaged {
             // Check initial breakout threshold (tiny ~0.28 mm, 5x smaller than libinput).
             if self.acc_x * dx_mm < 0.0 {
-                self.acc_x *= 0.25;
+                self.acc_x *= 0.2;
             }
             if self.acc_y * dy_mm < 0.0 {
-                self.acc_y *= 0.25;
+                self.acc_y *= 0.2;
             }
             self.acc_x += dx_mm;
             self.acc_y += dy_mm;
@@ -120,24 +152,30 @@ impl MotionFilter {
                 return (0.0, 0.0);
             }
             self.engaged = true;
-            let out_x = self.acc_x;
-            let out_y = self.acc_y;
+            // Subtract noise-gate portion on breakout so first emitted scroll is silky, never a jump.
+            let excess = ((acc_mag - self.rest_gate_mm * 0.65) / acc_mag).clamp(0.15, 1.0);
+            let out_x = self.acc_x * excess;
+            let out_y = self.acc_y * excess;
             self.acc_x = 0.0;
             self.acc_y = 0.0;
+            self.last_step_mm = out_x.hypot(out_y);
             return (out_x, out_y);
         }
 
         // One-Euro adaptive low-pass on displacement when moving:
-        // Low cutoff at slow speeds removes tremor; high cutoff at fast speeds gives 0 lag.
+        // Low cutoff at slow speeds removes end-of-scroll tremor; high cutoff at fast speeds gives 0 lag.
         let cutoff = self.min_cutoff_hz + self.beta * speed;
         let alpha = smoothing_alpha(dt, cutoff);
         let fx = self.vel_x * dt + alpha * (dx_mm - self.vel_x * dt);
         let fy = self.vel_y * dt + alpha * (dy_mm - self.vel_y * dt);
 
-        // Micro-deadband only when crawling near rest (< 5 mm/s).
-        if speed < 5.0 && fx.hypot(fy) < 0.045 {
+        // Micro-deadband when crawling near rest (< 8 mm/s) to absorb end-of-scroll finger shake.
+        let fmag = fx.hypot(fy);
+        if speed < 8.0 && fmag < 0.075 {
+            self.last_step_mm *= 0.7;
             return (0.0, 0.0);
         }
+        self.last_step_mm = 0.5 * self.last_step_mm + 0.5 * fmag;
         (fx, fy)
     }
 }
