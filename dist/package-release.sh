@@ -62,13 +62,19 @@ echo "==> Done! Start with: systemctl --user enable --now silkpad.service"
 EOF
 chmod +x "$STAGE/install-release.sh"
 
-# 1. Full Linux release archive
+# 1. Full Linux prebuilt binary release archive
 tar -C "$OUT_DIR" -czf "$OUT_DIR/${PKG_NAME}.tar.gz" "$PKG_NAME"
 
-# 2. Standalone Quickshell ii frontend bundle
+# 2. Clean reproducible source tarball (for self-compilation / AUR / distro packaging)
+if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -C "$ROOT" archive --format=tar.gz --prefix="silkpad-${VERSION}/" HEAD \
+        -o "$OUT_DIR/silkpad-${VERSION}-src.tar.gz"
+fi
+
+# 3. Standalone Quickshell ii frontend bundle
 tar -C "$ROOT/adapters" -czf "$OUT_DIR/silkpad-quickshell-ii-${VERSION}.tar.gz" quickshell-ii
 
-# 3. Optional prebuilt Hyprland native plugin for host Hyprland version
+# 4. Optional prebuilt Hyprland native plugin for host Hyprland version
 if pkg-config --exists hyprland 2>/dev/null; then
     HYPR_VER="$(pkg-config --modversion hyprland)"
     make -C "$ROOT/adapters/hyprland"
