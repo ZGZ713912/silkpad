@@ -1,0 +1,31 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release packages
+        run: |
+          chmod +x dist/package-release.sh
+          ./dist/package-release.sh "${GITHUB_REF_NAME}"
+      - name: Publish GitHub Release if not already created
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" \
+              target/release-dist/*.tar.gz target/release-dist/SHA256SUMS.txt \
+              --title "silkpad ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
