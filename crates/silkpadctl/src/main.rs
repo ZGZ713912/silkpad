@@ -1,7 +1,9 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -10,6 +12,7 @@ use silkpad_core::recording::{Header, Reader, Writer};
 use silkpad_core::stats::{Accumulator, Summary};
 use silkpad_core::Frame;
 use silkpad_input::Touchpad;
+use silkpad_proto::{Call, DaemonStatus, Request, Response};
 
 #[derive(Parser)]
 #[command(name = "silkpadctl", version, about = "silkpad command-line tool")]
@@ -66,6 +69,27 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show live status of the running silkpadd daemon.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print active configuration from silkpadd as JSON.
+    Config,
+    /// Reset silkpadd configuration back to macOS defaults.
+    ResetConfig,
+    /// Enable or disable trackpad processing in silkpadd.
+    Enable {
+        /// Pass `false` to pause/ungrab, `true` to resume.
+        #[arg(default_value_t = true)]
+        enabled: bool,
+    },
+    /// Line-delimited JSON-RPC duplex bridge over stdin/stdout (used by Quickshell ii).
+    Bridge {
+        /// Target live preview FPS (default 45).
+        #[arg(long, default_value_t = 45)]
+        fps: u8,
+    },
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -103,6 +127,11 @@ fn main() -> Result<()> {
         } => record(device, out, note, duration, grab),
         Cmd::Replay { file, speed, json } => replay(file, speed, json),
         Cmd::Stats { file, json } => stats(file, json),
+        Cmd::Status { json } => daemon_status(json),
+        Cmd::Config => daemon_config(),
+        Cmd::ResetConfig => daemon_reset_config(),
+        Cmd::Enable { enabled } => daemon_enable(enabled),
+        Cmd::Bridge { fps } => bridge(fps),
     }
 }
 
@@ -345,4 +374,215 @@ fn print_summary(s: &Summary) {
     println!("touch minor   {}", d(&s.touch_minor));
     println!("x range mm    {:.1} .. {:.1}", s.x_mm.0, s.x_mm.1);
     println!("y range mm    {:.1} .. {:.1}", s.y_mm.0, s.y_mm.1);
+}
+
+fn rpc_call(call: Call) -> Result<serde_json::Value> {
+    let sock = silkpad_proto::socket_path();
+    let mut stream = UnixStream::connect(&sock).with_context(|| {
+        format!(
+            "connecting to silkpadd at {} (is silkpadd running?)",
+            sock.display()
+        )
+    })?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let req = Request {
+        jsonrpc: "2.0".into(),
+        id: Some(1),
+        call,
+    };
+    let mut payload = serde_json::to_string(&req)?;
+    payload.push('\n');
+    stream.write_all(payload.as_bytes())?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let resp: Response = serde_json::from_str(&line).context("invalid daemon response")?;
+    if let Some(err) = resp.error {
+        bail!("daemon error ({}): {}", err.code, err.message);
+    }
+    Ok(resp.result.unwrap_or(serde_json::Value::Null))
+}
+
+fn daemon_status(json: bool) -> Result<()> {
+    let val = rpc_call(Call::GetStatus)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        let s: DaemonStatus = serde_json::from_value(val)?;
+        println!("daemon        v{}", s.daemon_version);
+        println!(
+            "device        {} ({})",
+            s.device
+                .as_ref()
+                .and_then(|d| d.model.as_deref())
+                .unwrap_or("none"),
+            s.device_path.as_deref().unwrap_or("-")
+        );
+        println!(
+            "state         enabled={} grabbed={} backend={} hypr_plugin={}",
+            s.enabled, s.grabbed, s.active_backend, s.hypr_plugin_connected
+        );
+        println!(
+            "telemetry     rate={:.1} Hz  latency p50={}us p99={}us  app={}",
+            s.active_rate_hz,
+            s.latency_p50_us,
+            s.latency_p99_us,
+            s.active_app.as_deref().unwrap_or("-")
+        );
+        println!(
+            "gesture       {} ({}f, progress {:.0}%)",
+            s.gesture.state,
+            s.gesture.fingers,
+            s.gesture.progress * 100.0
+        );
+    }
+    Ok(())
+}
+
+fn daemon_config() -> Result<()> {
+    let val = rpc_call(Call::GetConfig)?;
+    println!("{}", serde_json::to_string_pretty(&val)?);
+    Ok(())
+}
+
+fn daemon_reset_config() -> Result<()> {
+    let val = rpc_call(Call::ResetConfig)?;
+    println!("{}", serde_json::to_string_pretty(&val)?);
+    Ok(())
+}
+
+fn daemon_enable(enabled: bool) -> Result<()> {
+    let val = rpc_call(Call::SetEnabled { enabled })?;
+    println!("{}", serde_json::to_string_pretty(&val)?);
+    Ok(())
+}
+
+/// Auto-reconnecting stdin/stdout JSON-RPC bridge for Quickshell `ii` (`Silkpad.qml`).
+///
+/// Emits `{"method":"bridge_state","params":{"connected":true|false}}` on state changes,
+/// automatically fetches initial status + config + subscribes to live updates on connect,
+/// and forwards any JSON-RPC request written to stdin directly to `silkpadd`.
+fn bridge(fps: u8) -> Result<()> {
+    install_signal_handlers();
+    let (in_tx, in_rx) = mpsc::channel::<String>();
+
+    // Background stdin reader so we can multiplex stdin commands across reconnects.
+    std::thread::Builder::new()
+        .name("silkpadctl-bridge-stdin".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines().map_while(Result::ok) {
+                let t = line.trim().to_string();
+                if !t.is_empty() && in_tx.send(t).is_err() {
+                    break;
+                }
+            }
+            STOP.store(true, Ordering::SeqCst);
+        })?;
+
+    let emit_stdout = |line: &str| -> Result<()> {
+        let mut out = std::io::stdout().lock();
+        out.write_all(line.as_bytes())?;
+        if !line.ends_with('\n') {
+            out.write_all(b"\n")?;
+        }
+        out.flush()?;
+        Ok(())
+    };
+
+    let mut announced_disconnected = false;
+    while !STOP.load(Ordering::SeqCst) {
+        let sock = silkpad_proto::socket_path();
+        let Ok(stream) = UnixStream::connect(&sock) else {
+            if !announced_disconnected {
+                let _ = emit_stdout(r#"{"method":"bridge_state","params":{"connected":false}}"#);
+                announced_disconnected = true;
+            }
+            // Drain any stale stdin lines while disconnected.
+            while in_rx.try_recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(800));
+            continue;
+        };
+
+        announced_disconnected = false;
+        let _ = emit_stdout(r#"{"method":"bridge_state","params":{"connected":true}}"#);
+
+        let Ok(mut writer) = stream.try_clone() else {
+            continue;
+        };
+
+        // Prime client immediately with status, config, and live subscription.
+        let init_calls = [
+            Request {
+                jsonrpc: "2.0".into(),
+                id: Some(100001),
+                call: Call::GetStatus,
+            },
+            Request {
+                jsonrpc: "2.0".into(),
+                id: Some(100002),
+                call: Call::GetConfig,
+            },
+            Request {
+                jsonrpc: "2.0".into(),
+                id: Some(100003),
+                call: Call::SubscribeLive { fps: Some(fps) },
+            },
+        ];
+        for req in &init_calls {
+            if let Ok(mut s) = serde_json::to_string(req) {
+                s.push('\n');
+                let _ = writer.write_all(s.as_bytes());
+            }
+        }
+
+        // Spawn reader thread forwarding daemon lines -> stdout.
+        let alive = std::sync::Arc::new(AtomicBool::new(true));
+        let alive_r = std::sync::Arc::clone(&alive);
+        let reader_handle = std::thread::Builder::new()
+            .name("silkpadctl-bridge-read".into())
+            .spawn(move || {
+                let reader = BufReader::new(stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    let mut out = std::io::stdout().lock();
+                    if out.write_all(line.as_bytes()).is_err()
+                        || out.write_all(b"\n").is_err()
+                        || out.flush().is_err()
+                    {
+                        STOP.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+                alive_r.store(false, Ordering::SeqCst);
+            })
+            .ok();
+
+        // Forward stdin lines -> daemon socket until disconnected or stopped.
+        while alive.load(Ordering::SeqCst) && !STOP.load(Ordering::SeqCst) {
+            match in_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(mut line) => {
+                    line.push('\n');
+                    if writer.write_all(line.as_bytes()).is_err() {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    STOP.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+        let _ = writer.shutdown(std::net::Shutdown::Both);
+        if let Some(h) = reader_handle {
+            let _ = h.join();
+        }
+        if !STOP.load(Ordering::SeqCst) {
+            let _ = emit_stdout(r#"{"method":"bridge_state","params":{"connected":false}}"#);
+            announced_disconnected = true;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    Ok(())
 }

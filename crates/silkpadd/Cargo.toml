@@ -10,8 +10,12 @@ repository.workspace = true
 [dependencies]
 silkpad-core.workspace = true
 silkpad-input.workspace = true
+silkpad-output.workspace = true
 silkpad-proto.workspace = true
+silkpad-rules.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+libc.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

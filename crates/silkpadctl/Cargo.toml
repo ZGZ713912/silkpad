@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 silkpad-core.workspace = true
 silkpad-input.workspace = true
+silkpad-proto.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true

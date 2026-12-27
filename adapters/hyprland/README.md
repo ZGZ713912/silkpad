@@ -1,13 +1,21 @@
-# Hyprland adapter
+# Hyprland Native Adapter (`libsilkpad_hyprland.so`)
 
-Planned for P3. A Hyprland plugin that connects to `silkpadd` and injects
-events directly into the compositor, bypassing libinput:
+A lightweight Hyprland C++ plugin that registers a virtual native `IPointer`
+(`silkpad-native`) inside Hyprland and connects to `silkpadd` over
+`$XDG_RUNTIME_DIR/silkpad-hypr.sock` (`0600`) on Hyprland's Wayland event loop.
 
-- `InputManager::onMouseWheel` with `WL_POINTER_AXIS_SOURCE_FINGER` for
-  continuous scrolling and inertia
-- `onSwipeBegin/Update/End` and `onPinch*` so Hyprland's own gestures
-  (workspace swipe) and the `pointer-gestures` protocol keep working
-- active window class, for per-app rules
+## What it provides (bypassing libinput completely)
 
-Targets the Hyprland version installed on the development machine
-(0.56.x at the time of writing).
+- **Native finger-source smooth scrolling & inertia** (`WL_POINTER_AXIS_SOURCE_FINGER` / `CONTINUOUS`)
+- **True 1:1 follow-finger workspace swipe** via `CUnifiedWorkspaceSwipeGesture` for any finger count configured in silkpad
+- **Native Wayland pinch-to-zoom** (`onPinchBegin/Update/End`) forwarded directly to Wayland apps
+- **Zero double pointer acceleration** (`SMotionEvent` injected directly)
+- **Automatic reconnect & zero-downtime fallback**: if the plugin is unloaded, `silkpadd` seamlessly falls back to `uinput`
+
+## Build & Load
+
+```sh
+cd adapters/hyprland
+make
+hyprctl plugin load "$(pwd)/libsilkpad_hyprland.so"
+```

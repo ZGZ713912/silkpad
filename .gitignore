@@ -12,6 +12,9 @@ studio/src-tauri/gen
 recordings/*.jsonl
 !recordings/fixtures/*.jsonl
 
+# compiled compositor plugins
+adapters/hyprland/*.so
+
 .idea
 .vscode
 *.swp
